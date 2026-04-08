@@ -113,6 +113,11 @@ def get_config(variant: Variant) -> Config:
 class RMSNorm(nn.Module):
     @nn.compact
     def __call__(self, x, cond):
+        # x is a token sequence from one expert, usually [B, T, D].
+        # cond is expert-specific: [B, D] or None.
+        # In Pi0/Pi0.5, adarms_cond is passed as [None, cond], so:
+        # - prefix expert uses cond=None (regular RMSNorm)
+        # - suffix/action expert uses cond=adarms_cond (adaptive RMSNorm)
         dtype = x.dtype  # original dtype, could be half-precision
         var = jnp.mean(jnp.square(x.astype(jnp.float32)), axis=-1, keepdims=True)  # compute variance in float32
         normed_inputs = jnp.asarray(x * jnp.reciprocal(jnp.sqrt(var + 1e-06)))  # compute normalization in float32
@@ -126,7 +131,7 @@ class RMSNorm(nn.Module):
 
         # adaptive RMSNorm
         modulation = nn.Dense(x.shape[-1] * 3, kernel_init=nn.initializers.zeros, dtype=dtype)(cond)
-        scale, shift, gate = jnp.split(modulation[:, None, :], 3, axis=-1)
+        scale, shift, gate = jnp.split(modulation[:, None, :], 3, axis=-1)  # each [B, 1, D]
         normed_inputs = normed_inputs * (1 + scale) + shift  # scale and shift in float32
         return normed_inputs.astype(dtype), gate
 

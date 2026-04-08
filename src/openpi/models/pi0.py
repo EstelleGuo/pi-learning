@@ -18,6 +18,7 @@ logger = logging.getLogger("openpi")
 
 def make_attn_mask(input_mask, mask_ar):
     """Adapted from big_vision.
+    N：这一批每个样本当前参与注意力的token总数
 
     Tokens can attend to valid inputs tokens which have a cumulative mask_ar
     smaller or equal to theirs. This way `mask_ar` bool[?B, N] can be used to
@@ -89,6 +90,7 @@ class Pi0(_model.BaseModel):
         )
         img.lazy_init(next(iter(config.fake_obs().images.values())), train=False, rngs=rngs)
         self.PaliGemma = nnx.Dict(llm=llm, img=img)
+
         self.action_in_proj = nnx.Linear(config.action_dim, action_expert_config.width, rngs=rngs)
         if config.pi05:
             self.time_mlp_in = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
@@ -106,6 +108,9 @@ class Pi0(_model.BaseModel):
     def embed_prefix(
         self, obs: _model.Observation
     ) -> tuple[at.Float[at.Array, "b s emb"], at.Bool[at.Array, "b s"], at.Bool[at.Array, " s"]]:
+        # obs.image_masks 模态级：这一路图像要不要用
+        # input_mask token级：哪些 token 是有效的
+        # ar_mask 结构级：token 之间怎么互相看
         input_mask = []
         ar_mask = []
         tokens = []
@@ -116,7 +121,8 @@ class Pi0(_model.BaseModel):
             tokens.append(image_tokens)
             input_mask.append(
                 einops.repeat(
-                    obs.image_masks[name],
+                    obs.image_masks[name],  # 原本是每个样本一个布尔值，表示这张图像是否有效。
+                    # 但图像编码后会变成一串 token，所以要把这个布尔值复制到每个 token 上
                     "b -> b s",
                     s=image_tokens.shape[1],
                 )
@@ -145,6 +151,14 @@ class Pi0(_model.BaseModel):
         at.Bool[at.Array, " s"],
         at.Float[at.Array, "b emb"] | None,
     ]:
+        # 在train时：x_t是"噪声混合的动作"，time是从高斯分布采样的
+        # 在inference时：x_t是当前velocity估计，time从1→0逐步推进
+
+        # Pi0 vs Pi05的区别：
+        # - Pi0: 用MLP在suffix内部混合 time + action 信息
+        #        (因为这样attention能同时看到两者)
+        # - Pi05: 用adaRMS，让time通过额外的conditioning信号注入
+        #         (这样time不占用suffix的token位置，更高效)
         input_mask = []
         ar_mask = []
         tokens = []
@@ -152,12 +166,13 @@ class Pi0(_model.BaseModel):
             # add a single state token
             state_token = self.state_proj(obs.state)[:, None, :]
             tokens.append(state_token)
-            input_mask.append(jnp.ones((obs.state.shape[0], 1), dtype=jnp.bool_))
+            input_mask.append(jnp.ones((obs.state.shape[0], 1), dtype=jnp.bool_))  # 创建一个（B，1）全True的mask，表示这个state token是有效的
             # image/language inputs do not attend to state or actions
             ar_mask += [True]
 
         action_tokens = self.action_in_proj(noisy_actions)
         # embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
+        # (B，D）
         time_emb = posemb_sincos(timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
         if self.pi05:
             # time MLP (for adaRMS)
@@ -189,6 +204,20 @@ class Pi0(_model.BaseModel):
     def compute_loss(
         self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
     ) -> at.Float[at.Array, "*b ah"]:
+        '''
+        目标：预测velocity（noise - action）
+
+        1. 随机采样时间t ∈ (0, 1]
+        2. 生成噪声 z ~ N(0, 1)
+        3. 混合：x_t = t*z + (1-t)*a_target
+        4. 目标：u_t = z - a_target
+        5. 模型输出 v_t = forward(x_t, t)
+        6. Loss = MSE(v_t, u_t)
+
+        为什么要一次forward pass处理prefix+suffix？
+        - 效率：减少forward次数
+        - attention：suffix能看到prefix的所有信息（通过单向注意）
+        '''
         preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
         observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
 
@@ -222,6 +251,22 @@ class Pi0(_model.BaseModel):
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
     ) -> _model.Actions:
+        '''
+        推理时不能一次得到答案，需要ODE求解。
+
+        大策略：
+        1. KV cache预热：先做一次prefix的forward，缓存prefix的KV
+        2. 从x_t = 高斯噪声开始
+        3. 逐步迭代：
+        - embed_suffix(x_t, t)
+        - forward只需要对suffix计算（prefix用缓存）
+        - 通过ODE更新x_t -> x_(t-dt)
+        4. t=0时停止，x_0就是预测的动作
+
+        为什么要用KV cache？
+        - Prefix在整个推理过程都不变
+        - 不cache的话，每次iterate都要重新计算prefix的attention
+        '''
         observation = _model.preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
         # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.

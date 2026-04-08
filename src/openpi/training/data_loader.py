@@ -136,6 +136,11 @@ def create_torch_dataset(
         raise ValueError("Repo ID is not set. Cannot create dataset.")
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
+    
+    # Support local parquet dataset for offline training.
+    if repo_id == "local_libero":
+        from openpi.training.local_dataset import LocalParquetDataset
+        return LocalParquetDataset("data/episode_000000.parquet", action_horizon=action_horizon)
 
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
     dataset = lerobot_dataset.LeRobotDataset(
