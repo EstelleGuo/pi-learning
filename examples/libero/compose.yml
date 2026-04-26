@@ -8,6 +8,11 @@ services:
     build:
       context: ../..
       dockerfile: examples/libero/Dockerfile
+      network: host
+      args:
+        HTTP_PROXY: ${HTTP_PROXY-}
+        HTTPS_PROXY: ${HTTPS_PROXY-}
+        NO_PROXY: ${NO_PROXY-}
     init: true
     tty: true
     network_mode: host
@@ -36,6 +41,11 @@ services:
     build:
       context: ../..
       dockerfile: scripts/docker/serve_policy.Dockerfile
+      network: host
+      args:
+        HTTP_PROXY: ${HTTP_PROXY-}
+        HTTPS_PROXY: ${HTTPS_PROXY-}
+        NO_PROXY: ${NO_PROXY-}
     init: true
     tty: true
     network_mode: host
@@ -46,6 +56,8 @@ services:
       - SERVER_ARGS
       - OPENPI_DATA_HOME=/openpi_assets
       - IS_DOCKER=true
+      - XLA_PYTHON_CLIENT_MEM_FRACTION=0.85
+      - XLA_PYTHON_CLIENT_PREALLOCATE=true
 
     # Comment out this block if not running on a machine with GPUs.
     deploy:

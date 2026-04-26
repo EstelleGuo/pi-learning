@@ -81,7 +81,7 @@ class Pi0(_model.BaseModel):
         llm.lazy_init(rngs=rngs, method="init", use_adarms=[False, True] if config.pi05 else [False, False])
         img = nnx_bridge.ToNNX(
             _siglip.Module(
-                num_classes=paligemma_config.width,
+                num_classes=paligemma_config.width,  # SigLIP 最后输出头的维度
                 variant="So400m/14",
                 pool_type="none",
                 scan=True,
